@@ -1,0 +1,18 @@
+# Debian's readsb package is built without RTL-SDR support, so compile upstream with RTLSDR=yes.
+FROM docker.io/library/debian:trixie-slim AS build
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    build-essential git ca-certificates pkg-config librtlsdr-dev libzstd-dev zlib1g-dev libncurses-dev
+# shortcut: tracks upstream's default branch; pin READSB_REF to a commit if a rebuild ever breaks
+ARG READSB_REF=dev
+RUN git clone --depth 1 --branch "$READSB_REF" https://github.com/wiedehopf/readsb.git /src \
+ && make -C /src -j"$(nproc)" RTLSDR=yes
+
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    librtlsdr0 libzstd1 zlib1g libncurses6 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/readsb /usr/local/bin/readsb
+CMD exec readsb --device-type rtlsdr --gain "$GAIN" --lat "$LAT" --lon "$LON" \
+    --write-json /run/readsb --write-json-every 1 --quiet \
+    --net --net-bo-port 30005 --net-bi-port 30104
+# Beast out 30005: piaware reads it. Beast in 30104: piaware's MLAT positions come back. (readsb port defaults are 0 = off)

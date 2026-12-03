@@ -1,0 +1,69 @@
+services:
+  decoder:
+    build: ./decoder
+    restart: unless-stopped
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    group_add:
+      - keep-groups # rootless podman: keep host user's plugdev group so the SDR can be opened
+    environment:
+      LAT: ${LAT}
+      LON: ${LON}
+      GAIN: ${GAIN:-49.6}
+    volumes:
+      - readsb-json:/run/readsb
+
+  piaware:
+    # FlightAware feeder: shares what the decoder hears, returns MLAT positions for planes that don't send theirs
+    image: ghcr.io/sdr-enthusiasts/docker-piaware:latest
+    restart: unless-stopped
+    depends_on:
+      - decoder
+    environment:
+      TZ: ${TZ:-UTC}
+      RECEIVER_TYPE: relay
+      BEASTHOST: decoder
+      BEASTPORT: "30005"
+      MLAT_RESULTS_BEASTHOST: decoder
+      MLAT_RESULTS_BEASTPORT: "30104"
+      FEEDER_ID: ${PIAWARE_FEEDER_ID}
+    tmpfs:
+      - /run:exec,size=64M
+      - /var/log
+
+  db:
+    image: docker.io/library/postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: raspiradio
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: raspiradio
+      TZ: ${TZ:-UTC}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  api:
+    build: ./app
+    restart: unless-stopped
+    depends_on:
+      - db
+      - decoder
+    ports:
+      - "8080:8080"
+    environment:
+      LAT: ${LAT}
+      LON: ${LON}
+      DATABASE_URL: postgresql://raspiradio:${POSTGRES_PASSWORD}@db:5432/raspiradio
+      API_TOKEN: ${API_TOKEN}
+      AEROAPI_KEY: ${AEROAPI_KEY:-}
+      AEROAPI_DAILY_LIMIT: ${AEROAPI_DAILY_LIMIT:-30}
+      AEROAPI_MONTHLY_LIMIT: ${AEROAPI_MONTHLY_LIMIT:-900}
+      MAP_STYLE_URL: ${MAP_STYLE_URL:-}
+      TZ: ${TZ:-UTC}
+      PGTZ: ${TZ:-UTC} # SQL hour-of-day stats in local time
+    volumes:
+      - readsb-json:/run/readsb:ro
+
+volumes:
+  readsb-json:
+  pgdata:

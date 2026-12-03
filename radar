@@ -1,0 +1,3 @@
+#!/bin/sh
+# Open the ASCII radar TUI on the Pi (uses the api container, which already has the token).
+exec podman exec -it -e TERM="${TERM:-xterm-256color}" raspiradio_api_1 python -m raspiradio.tui

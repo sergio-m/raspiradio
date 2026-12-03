@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raspiradio radar</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/4.7.1/maplibre-gl.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/maplibre-gl/4.7.1/maplibre-gl.min.js"></script>
+<script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.0.22/leaflet-maplibre-gl.js"></script>
+<style>
+  :root { --bg: #0d1117; --panel: #161b22; --line: #30363d; --fg: #c9d1d9; --dim: #8b949e; --sel: #1f3a5f; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 13px/1.4 ui-monospace, Menlo, monospace; }
+  body { display: flex; flex-direction: column; }
+  header { padding: 6px 12px; border-bottom: 1px solid var(--line); display: flex; gap: 16px; align-items: baseline; }
+  header b { font-size: 15px; }
+  #status { color: var(--dim); }
+  main { flex: 1; display: flex; min-height: 0; }
+  #map { flex: 1; min-width: 0; background: var(--bg); }
+  #right { width: 640px; display: flex; flex-direction: column; border-left: 1px solid var(--line); }
+  #tablewrap { flex: 1; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th { position: sticky; top: 0; background: var(--panel); text-align: left; color: var(--dim); font-weight: normal; }
+  th, td { padding: 3px 6px; white-space: nowrap; }
+  td.n, th.n { text-align: right; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: #1c2128; }
+  tbody tr.sel { background: var(--sel); }
+  #details { border-top: 1px solid var(--line); padding: 8px 12px; min-height: 120px; background: var(--panel); }
+  .dim { color: var(--dim); } .ok { color: #3fb950; font-weight: bold; } .fa { color: #39c5cf; } .err { color: #f85149; }
+  button { font: inherit; background: #21262d; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 8px; cursor: pointer; margin-top: 4px; }
+  /* map markers */
+  .plane { position: relative; }
+  .plane svg { position: absolute; left: -10px; top: -10px; width: 20px; height: 20px; filter: drop-shadow(0 0 2px #000); }
+  .plane span { position: absolute; left: 12px; top: -8px; font-size: 11px; white-space: nowrap; text-shadow: 0 0 3px #000, 0 0 3px #000; }
+  .plane.sel svg { filter: drop-shadow(0 0 4px #fff); }
+  .plane.sel span { font-weight: bold; color: #fff; }
+  .airport { color: #d2a8ff; font-size: 11px; white-space: nowrap; text-shadow: 0 0 3px #000; transform: translate(-5px, -8px); }
+  .ring { color: var(--dim); font-size: 11px; white-space: nowrap; transform: translate(4px, -14px); }
+  .home { color: #f85149; font-size: 16px; transform: translate(-6px, -11px); }
+  #login { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: none; align-items: center; justify-content: center; z-index: 9999; }
+  #login form { background: var(--panel); border: 1px solid var(--line); padding: 20px; border-radius: 6px; width: min(420px, calc(100% - 32px)); }
+  #login input { width: 100%; font: inherit; padding: 6px; margin: 8px 0; background: var(--bg); color: var(--fg); border: 1px solid var(--line); }
+  @media (max-width: 900px) {
+    main { flex-direction: column; }
+    #map { flex: none; height: 55vh; }
+    #right { width: auto; border-left: none; }
+  }
+</style>
+</head>
+<body>
+<header><b>raspiradio</b><span id="status">connecting…</span></header>
+<main>
+  <div id="map"></div>
+  <div id="right">
+    <div id="tablewrap"><table>
+      <thead><tr><th>Flight</th><th>Route</th><th>Type</th><th class="n">Alt ft</th><th class="n">Spd kt</th><th class="n">Dist km</th><th class="n">Brg</th><th>Sqk</th><th class="n">Seen</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+    <div id="details"></div>
+  </div>
+</main>
+<div id="login"><form>
+  <b>API token</b>
+  <div class="dim">The API_TOKEN from ~/raspiradio/.env on the Pi. Saved in this browser only.</div>
+  <input type="password" autocomplete="off" required>
+  <button>Connect</button>
+</form></div>
+<script>
+const KEY = "raspiradio_token";
+const RINGS_KM = [25, 50, 100, 200];
+const TRACK_MINUTES = 120;   // bold path of the selected plane
+const TRAIL_MINUTES = 30;    // faint trails of all other planes
+let token = "";
+try { token = localStorage.getItem(KEY) || ""; } catch {}
+let planes = [], selected = null, timer = null;
+const markers = new Map();               // hex -> Leaflet marker
+const faCache = new Map();               // callsign -> FlightAware flight | false (nothing airborne)
+const faPending = new Set();
+const faError = new Map();               // callsign -> last error message
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+// ---- API ----
+async function api(path) {
+  const r = await fetch(path, { headers: { Authorization: `Bearer ${token}` } });
+  if (r.status === 401) { askToken(); throw new Error("invalid token"); }
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+  return r.json();
+}
+function askToken() {
+  clearInterval(timer); timer = null;
+  $("#login").style.display = "flex";
+  $("#login input").focus();
+}
+$("#login form").addEventListener("submit", e => {
+  e.preventDefault();
+  token = $("#login input").value.trim();
+  try { localStorage.setItem(KEY, token); } catch {}
+  $("#login").style.display = "none";
+  start();
+});
+
+// ---- formatting (same rules as the TUI) ----
+const altColor = a => a == null ? "#ffffff" : a < 5000 ? "#e3b341" : a < 20000 ? "#3fb950" : "#39c5cf";
+const trunc = (s, n = 12) => s.length <= n ? s : s.slice(0, n - 1) + "…";
+const fmt = (v, d = 0) => v == null ? "" : Number(v).toFixed(d);
+const hhmm = iso => iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "?";
+function routeStr(p, fa) {
+  if (fa) { const c = a => (a && (a.code_iata || a.code_icao || a.code)) || "?"; return `${c(fa.origin)}→${c(fa.destination)}`; }
+  const r = p.route; if (!r) return "";
+  const c = a => a.iata_code || a.icao_code || "?";
+  return `${c(r.origin)}→${c(r.destination)}`;
+}
+function typeStr(p, fa) {
+  const a = p.aircraft_info || {};
+  return trunc(a.type || (fa || {}).aircraft_type || a.icao_type || "");
+}
+
+// ---- map ----
+const map = L.map("map", { zoomControl: true, preferCanvas: false });
+
+const trailLayer = L.layerGroup().addTo(map);   // under the selected path
+const trackLayer = L.layerGroup().addTo(map);
+const planeLayer = L.layerGroup().addTo(map);
+let home = null;
+
+function drawStatic(rx, airports) {
+  home = [rx.lat, rx.lon];
+  // vector basemap drawn by MapLibre GL under Leaflet's overlays; style URL (and any CARTO key) comes from MAP_STYLE_URL in .env
+  L.maplibreGL({ style: rx.map_style, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>' }).addTo(map);
+  map.setView(home, 9);
+  for (const km of RINGS_KM) {
+    L.circle(home, { radius: km * 1000, color: "#8b949e", weight: 1, opacity: .5, fill: false, dashArray: "4 6", interactive: false }).addTo(map);
+    L.marker([rx.lat + km / 111.32, rx.lon], { icon: L.divIcon({ className: "ring", html: `${km} km`, iconSize: null }), interactive: false }).addTo(map);
+  }
+  L.marker(home, { icon: L.divIcon({ className: "home", html: "◉", iconSize: null }), interactive: false }).addTo(map);
+  for (const a of airports)
+    L.marker([a.lat, a.lon], { icon: L.divIcon({ className: "airport", html: `▲ ${esc(a.ident)}`, iconSize: null }), title: a.name, keyboard: false }).addTo(map);
+}
+
+function planeIcon(p) {
+  const rot = p.track ?? 0;
+  const shape = p.track == null ? '<circle r="4" fill="currentColor"/>' : '<path d="M0,-9 L6,8 L0,4 L-6,8Z" fill="currentColor"/>';
+  return L.divIcon({
+    className: "", iconSize: null,
+    html: `<div class="plane${p.hex === selected ? " sel" : ""}" style="color:${altColor(p.alt_ft)}">`
+        + `<svg viewBox="-10 -10 20 20" style="transform:rotate(${rot}deg)">${shape}</svg>`
+        + `<span>${esc(p.flight || p.hex)}<br>${p.alt_ft == null ? "" : Math.round(p.alt_ft / 100)}</span></div>`,
+  });
+}
+
+function drawPlanes() {
+  const live = new Set();
+  for (const p of planes) {
+    if (p.lat == null || p.lon == null) continue;
+    live.add(p.hex);
+    let m = markers.get(p.hex);
+    if (!m) {
+      m = L.marker([p.lat, p.lon], { keyboard: false }).on("click", () => select(p.hex)).addTo(planeLayer);
+      markers.set(p.hex, m);
+    }
+    m.setLatLng([p.lat, p.lon]).setIcon(planeIcon(p)).setZIndexOffset(p.hex === selected ? 1000 : 0);
+  }
+  for (const [hex, m] of markers) if (!live.has(hex)) { m.remove(); markers.delete(hex); }
+}
+
+// ---- flight path of the selected plane ----
+let trackPoints = [], trackFor = null, trackAt = 0;
+async function loadTrack() {
+  const hex = selected;
+  if (!hex) return;
+  try {
+    const pts = await api(`/api/aircraft/${hex}/track?minutes=${TRACK_MINUTES}`);
+    if (hex === selected) { trackPoints = pts; trackFor = hex; trackAt = Date.now(); drawTrack(); }
+  } catch (e) { setStatus(e.message, true); }
+}
+function drawTrack() {
+  trackLayer.clearLayers();
+  if (!selected || trackFor !== selected) return;
+  const p = planes.find(p => p.hex === selected);
+  const pts = trackPoints.map(t => ({ ll: [t.lat, t.lon], alt: t.alt_ft }));
+  if (p && p.lat != null) pts.push({ ll: [p.lat, p.lon], alt: p.alt_ft });  // live tail up to the current position
+  for (let i = 1; i < pts.length; i++)
+    L.polyline([pts[i - 1].ll, pts[i].ll], { color: altColor(pts[i].alt), weight: 3, opacity: .9, interactive: false }).addTo(trackLayer);
+  for (const t of pts.slice(0, -1))
+    L.circleMarker(t.ll, { radius: 2, color: altColor(t.alt), weight: 1, fillOpacity: 1, interactive: false }).addTo(trackLayer);
+}
+
+// ---- faint trails of every other plane (one request every 10 s) ----
+let trails = {}, trailsAt = 0;
+async function loadTrails() {
+  trailsAt = Date.now();
+  try { trails = await api(`/api/tracks?minutes=${TRAIL_MINUTES}`); } catch (e) { setStatus(e.message, true); }
+}
+function drawTrails() {
+  trailLayer.clearLayers();
+  for (const p of planes) {
+    if (p.hex === selected || p.lat == null) continue;
+    const pts = (trails[p.hex] || []).map(t => [t[0], t[1]]);
+    pts.push([p.lat, p.lon]);
+    if (pts.length > 1) L.polyline(pts, { color: altColor(p.alt_ft), weight: 1.5, opacity: .35, interactive: false }).addTo(trailLayer);
+  }
+}
+
+// ---- table + details ----
+function drawTable() {
+  $("#rows").innerHTML = planes.map(p => {
+    const fa = faCache.get(p.flight);
+    return `<tr data-hex="${esc(p.hex)}"${p.hex === selected ? ' class="sel"' : ""}>`
+      + `<td style="color:${altColor(p.alt_ft)}">${esc(p.flight || "")}</td><td>${esc(routeStr(p, fa))}</td><td>${esc(typeStr(p, fa))}</td>`
+      + `<td class="n">${fmt(p.alt_ft)}</td><td class="n">${fmt(p.gs)}</td><td class="n">${fmt(p.dist_km, 1)}</td>`
+      + `<td class="n">${p.bearing == null ? "" : String(p.bearing).padStart(3, "0")}</td><td>${esc(p.squawk || "")}</td>`
+      + `<td class="n">${fmt(p.seen)}s</td></tr>`;
+  }).join("");
+}
+$("#rows").addEventListener("click", e => { const tr = e.target.closest("tr"); if (tr) select(tr.dataset.hex); });
+
+function drawDetails() {
+  const p = planes.find(p => p.hex === selected);
+  if (!p) { $("#details").innerHTML = '<span class="dim">Click a plane on the map or in the table. ↑/↓ to move, Esc to clear.</span>'; return; }
+  const a = p.aircraft_info || {}, r = p.route, fa = faCache.get(p.flight);
+  const airline = (r && r.airline && r.airline.name) || "";
+  let h = `<b>${esc(p.flight || p.hex)}</b>  hex ${esc(p.hex)} · squawk ${esc(p.squawk || "-")} · ${esc(a.icao_type || "?")} · ${esc(a.registration || "?")}<br>`;
+  if (fa) {
+    const [s, d] = routeStr(p, fa).split("→"), city = x => (x && (x.city || x.name)) || "";
+    h += `<span class="ok">✓ FlightAware</span> ${esc(airline)}  ${esc(city(fa.origin))} (${esc(s)}) → ${esc(city(fa.destination))} (${esc(d)})<br>`;
+  } else if (r) {
+    const [s, d] = routeStr(p).split("→");
+    h += `${esc(airline)}  ${esc(r.origin.municipality || "")} (${esc(s)}) → ${esc(r.destination.municipality || "")} (${esc(d)}) <span class="dim">scheduled, may be wrong</span><br>`;
+  } else h += '<span class="dim">route unknown</span><br>';
+  h += a.type ? `${esc(a.manufacturer || "")} ${esc(a.type)} · ${esc(a.registered_owner || "")}<br>` : '<span class="dim">aircraft unknown</span><br>';
+  if (fa) {
+    const d = fa.arrival_delay;
+    h += `<span class="fa">${esc(fa.status || "")} · dep ${hhmm(fa.actual_off)} · ETA ${hhmm(fa.estimated_on)} · ${fa.progress_percent || 0}%`
+      + (d ? ` · delay ${d > 0 ? "+" : ""}${Math.trunc(d / 60)}m` : "")
+      + (fa.gate_origin || fa.gate_destination ? ` · gates ${esc(fa.gate_origin || "?")}→${esc(fa.gate_destination || "?")}` : "")
+      + (fa.filed_altitude ? ` · filed FL${esc(fa.filed_altitude)}` : "") + "</span><br>";
+  } else if (fa === false) h += '<span class="dim">FlightAware: no airborne flight found for this callsign</span><br>';
+  else if (p.flight) h += faPending.has(p.flight) ? '<span class="dim">asking FlightAware…</span>'
+    : (faError.has(p.flight) ? `<span class="err">FlightAware: ${esc(faError.get(p.flight))}</span><br>` : "")
+      + '<button id="fa">Confirm with FlightAware</button> <span class="dim">uses 1 lookup from the monthly budget</span>';
+  $("#details").innerHTML = h;
+}
+$("#details").addEventListener("click", async e => {
+  if (e.target.id !== "fa") return;
+  const p = planes.find(p => p.hex === selected);
+  if (!p || !p.flight || faCache.has(p.flight) || faPending.has(p.flight)) return;  // once per callsign per page load
+  faPending.add(p.flight); faError.delete(p.flight); drawDetails();
+  try { faCache.set(p.flight, (await api(`/api/aircraft/${p.hex}/flightaware`)) || false); }
+  catch (err) { faError.set(p.flight, err.message); }
+  faPending.delete(p.flight); render();
+});
+
+function select(hex) {
+  selected = hex === selected ? null : hex;
+  trackFor = null; trackLayer.clearLayers();
+  render();
+  if (selected) loadTrack();
+}
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  if (e.key === "Escape") { selected && select(selected); return; }
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp" || !planes.length) return;
+  e.preventDefault();
+  const i = planes.findIndex(p => p.hex === selected);
+  const j = i < 0 ? 0 : Math.min(planes.length - 1, Math.max(0, i + (e.key === "ArrowDown" ? 1 : -1)));
+  if (planes[j].hex !== selected) select(planes[j].hex);
+  document.querySelector("tr.sel")?.scrollIntoView({ block: "nearest" });
+});
+
+function render() { drawTrails(); drawPlanes(); drawTrack(); drawTable(); drawDetails(); }
+function setStatus(msg, err) { $("#status").innerHTML = err ? `<span class="err">${esc(msg)}</span>` : esc(msg); }
+
+// ---- polling ----
+async function tick() {
+  try {
+    const data = await api("/api/aircraft");
+    planes = data.aircraft;
+    for (const p of planes) if (p.flightaware != null) faCache.set(p.flight, p.flightaware);  // looked up by any client
+    if (selected && !planes.some(p => p.hex === selected)) select(selected);  // plane gone: deselect
+    if (selected && Date.now() - trackAt > 10000) loadTrack();              // stored track grows every 10 s
+    if (Date.now() - trailsAt > 10000) loadTrails();
+    render();
+    setStatus(`${planes.length} aircraft · ${new Date(data.now * 1000).toLocaleTimeString()}`);
+  } catch (e) { setStatus(e.message, true); }
+}
+async function start() {
+  if (!token) return askToken();
+  try {
+    if (!home) {
+      const rx = await api("/api/receiver");
+      drawStatic(rx, await api("/api/airports?radius_km=300"));
+    }
+    tick();
+    if (!timer) timer = setInterval(tick, 1000);
+  } catch (e) { setStatus(e.message, true); }
+}
+start();
+</script>
+</body>
+</html>
