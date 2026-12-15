@@ -13,10 +13,10 @@ piaware (feeds FlightAware, returns MLAT positions)
 
 ### Web radar (any browser)
 
-Open **http://sm-raspi5.local:8080** and paste the API token when asked. It is saved in that browser's localStorage.
+Open **http://raspberrypi.local:8080** and paste the API token when asked. It is saved in that browser's localStorage.
 
 ```sh
-ssh sam@sm-raspi5.local "grep ^API_TOKEN= ~/raspiradio/.env | cut -d= -f2"   # print the token
+ssh pi@raspberrypi.local "grep ^API_TOKEN= ~/raspiradio/.env | cut -d= -f2"   # print the token
 ```
 
 - Vector map (CARTO Dark Matter via MapLibre GL) centred on the antenna, with range rings at 25/50/100/200 km and airports within 300 km.
@@ -34,24 +34,24 @@ font and sprite URLs. The page gets the URL from `/api/receiver`, so the key is 
 ### Terminal radar
 
 ```sh
-ssh sam@sm-raspi5.local
+ssh pi@raspberrypi.local
 ~/raspiradio/radar          # ASCII radar + table.  +/- zoom, arrows select, f FlightAware lookup, q quit
 ```
 
 From the Mac (needs `pip install textual httpx`):
 
 ```sh
-export RASPIRADIO_API=http://sm-raspi5.local:8080
-export RASPIRADIO_TOKEN=$(ssh sam@sm-raspi5.local "grep ^API_TOKEN= ~/raspiradio/.env | cut -d= -f2")
+export RASPIRADIO_API=http://raspberrypi.local:8080
+export RASPIRADIO_TOKEN=$(ssh pi@raspberrypi.local "grep ^API_TOKEN= ~/raspiradio/.env | cut -d= -f2")
 cd app && python -m raspiradio.tui
 ```
 
 ## API
 
-All `/api/*` calls need `Authorization: Bearer $RASPIRADIO_TOKEN`. Interactive docs: http://sm-raspi5.local:8080/docs (click Authorize).
+All `/api/*` calls need `Authorization: Bearer $RASPIRADIO_TOKEN`. Interactive docs: http://raspberrypi.local:8080/docs (click Authorize).
 
 ```sh
-curl -H "Authorization: Bearer $RASPIRADIO_TOKEN" http://sm-raspi5.local:8080/api/aircraft
+curl -H "Authorization: Bearer $RASPIRADIO_TOKEN" http://raspberrypi.local:8080/api/aircraft
 ```
 
 | Endpoint | What |
@@ -86,7 +86,7 @@ The `piaware` container sends decoded positions to FlightAware (about 50 KB/hour
 ## Database
 
 ```sh
-ssh -t sam@sm-raspi5.local podman exec -it raspiradio_db_1 psql -U raspiradio
+ssh -t pi@raspberrypi.local podman exec -it raspiradio_db_1 psql -U raspiradio
 ```
 
 | Table | What |
@@ -141,7 +141,7 @@ SELECT extract(hour FROM first_seen) AS hour, count(*) FROM aircraft GROUP BY 1 
 
 One-off from the Mac:
 ```sh
-ssh sam@sm-raspi5.local "podman exec raspiradio_db_1 psql -U raspiradio -c 'SELECT count(*) FROM aircraft'"
+ssh pi@raspberrypi.local "podman exec raspiradio_db_1 psql -U raspiradio -c 'SELECT count(*) FROM aircraft'"
 ```
 
 ## Operate (on the Pi)
@@ -155,8 +155,8 @@ podman logs -f raspiradio_decoder_1      # also raspiradio_api_1, raspiradio_pia
 Config lives in `~/raspiradio/.env`; every key in `.env.example` must be present (podman-compose 1.3 does not apply `${VAR:-default}` for unset variables). Deploy changes from the Mac:
 
 ```sh
-rsync -a --exclude .env --exclude __pycache__ ./ sam@sm-raspi5.local:raspiradio/
-ssh sam@sm-raspi5.local 'cd raspiradio && podman-compose build && systemctl --user restart raspiradio'
+rsync -a --exclude .env --exclude __pycache__ ./ pi@raspberrypi.local:raspiradio/
+ssh pi@raspberrypi.local 'cd raspiradio && podman-compose build && systemctl --user restart raspiradio'
 ```
 
-Host setup already done: `/etc/modprobe.d/blacklist-rtl-sdr.conf` (frees the dongle from the DVB-T driver), `rtl-sdr` udev rule (plugdev access), `loginctl enable-linger sam`, user unit `deploy/raspiradio.service`.
+Host setup already done: `/etc/modprobe.d/blacklist-rtl-sdr.conf` (frees the dongle from the DVB-T driver), `rtl-sdr` udev rule (plugdev access), `loginctl enable-linger $USER`, user unit `deploy/raspiradio.service`.

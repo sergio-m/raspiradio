@@ -1,6 +1,6 @@
 """ASCII radar + aircraft table. Talks only to the HTTP API, so it runs on the Pi or on the Mac.
 
-    RASPIRADIO_API=http://sm-raspi5.local:8080 RASPIRADIO_TOKEN=... python -m raspiradio.tui
+    RASPIRADIO_API=http://raspberrypi.local:8080 RASPIRADIO_TOKEN=... python -m raspiradio.tui
 """
 import os
 from datetime import datetime
