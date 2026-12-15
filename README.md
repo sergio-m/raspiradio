@@ -98,6 +98,52 @@ ssh -t sam@sm-raspi5.local podman exec -it raspiradio_db_1 psql -U raspiradio
 
 Port 5432 is not published; use the command above (or an SSH tunnel after binding the port to the Pi's localhost).
 
+### Useful queries
+
+Aircraft details come from the adsbdb cache: `lookups` rows keyed `aircraft/<hex>` hold `manufacturer`, `type`, `icao_type`, `registration`, `registered_owner`. Planes adsbdb doesn't know have no type and are filtered out.
+
+Most common types:
+```sql
+SELECT l.data->>'manufacturer' AS make, l.data->>'icao_type' AS type, count(*) AS planes
+FROM aircraft a JOIN lookups l ON l.key = 'aircraft/' || a.hex
+WHERE l.data->>'icao_type' IS NOT NULL
+GROUP BY 1, 2 ORDER BY planes DESC LIMIT 20;
+```
+
+Top owners/operators:
+```sql
+SELECT l.data->>'registered_owner' AS owner, count(*)
+FROM aircraft a JOIN lookups l ON l.key = 'aircraft/' || a.hex
+WHERE l.data->>'registered_owner' IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 20;
+```
+
+Rare types (seen at most twice):
+```sql
+SELECT l.data->>'type' AS model, l.data->>'registration' AS reg, a.flight, a.first_seen
+FROM aircraft a JOIN lookups l ON l.key = 'aircraft/' || a.hex
+WHERE l.data->>'icao_type' IN (
+  SELECT data->>'icao_type' FROM lookups WHERE key LIKE 'aircraft/%'
+  GROUP BY 1 HAVING count(*) <= 2)
+ORDER BY a.first_seen DESC;
+```
+
+Closest and lowest passes, last 24 h:
+```sql
+SELECT hex, flight, min(dist_km) AS closest_km, min(alt_ft) AS lowest_ft
+FROM positions WHERE ts > now() - interval '24 hours'
+GROUP BY hex, flight ORDER BY closest_km LIMIT 20;
+```
+
+Planes by hour of day:
+```sql
+SELECT extract(hour FROM first_seen) AS hour, count(*) FROM aircraft GROUP BY 1 ORDER BY 1;
+```
+
+One-off from the Mac:
+```sh
+ssh sam@sm-raspi5.local "podman exec raspiradio_db_1 psql -U raspiradio -c 'SELECT count(*) FROM aircraft'"
+```
+
 ## Operate (on the Pi)
 
 ```sh
